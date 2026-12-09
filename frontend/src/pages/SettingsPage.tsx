@@ -54,7 +54,7 @@ export function SettingsPage() {
             {!report && <li className="muted">Checking…</li>}
           </ul>
           <p className="small muted">
-            Claude Code and Codex run through their own command-line tools with your subscription login — no API keys.
+            Claude Code, Codex and Antigravity run through their own command-line tools with your subscription login — no API keys.
             They run with every tool switched off, in an empty folder, so text from a book can never make them run
             commands or read files. Subscriptions have usage limits; AXIOM caps each at a daily number of calls.
           </p>
@@ -66,10 +66,10 @@ export function SettingsPage() {
             <>
               <label className="switch-row big">
                 <span>
-                  <strong>Let “Auto” use Claude Code / Codex</strong>
+                  <strong>Let “Auto” use Claude Code / Codex / Antigravity</strong>
                   <span className="muted">
                     Short reasoning jobs (questions, hints, solutions, answer checks, quizzes, visualizations) then go to
-                    your subscription models; the selected passage and its context are sent to Anthropic or OpenAI.
+                    your subscription models; the selected passage and its context are sent to the chosen provider.
                     Long bulk jobs always stay on the local model unless you change them below.
                   </span>
                 </span>

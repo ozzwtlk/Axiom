@@ -11,7 +11,8 @@ Read `docs/ARCHITECTURE.md` (decisions, API contract) and `docs/STATUS.md` (what
 
 ## Commands
 ```
-scripts/start-local-llm.sh                        # Qwen3.6-35B-A3B + vision projector on :8081
+scripts/install-local-llm.sh                      # once: download Qwen4 + Vulkan llama.cpp
+scripts/start-local-llm.sh                        # Qwen4-35B-A3B + vision projector on :8081
 cd backend && uv run axiom serve --port 8000      # API + workers (+ built frontend)
 cd backend && uv run axiom import <pdf>
 cd backend && uv run axiom process <doc_id> --chapters 1,2
@@ -30,7 +31,7 @@ cd frontend && pnpm dev   # :5173, proxies /api → :8000
 8. The faithfulness checker may only *revert to source*, *drop a level's text* or *flag*; it never writes new prose.
 9. Generated visualization code runs only in the CSP + iframe sandbox (`visualization/generate.py`); never inline it into the app.
 10. `sections.summary_md` (window summaries) is optimizer context and must not be replaced; readers get `digest_md`.
-11. Subscription CLIs (`claude`, `codex`) run only through `model_adapters/cli_agents.py`: no tools, empty temp cwd, no user MCP/settings/hooks, no API keys in env, document text via stdin. Never add a tool or a writable dir.
+11. Subscription CLIs (`claude`, `codex`, `agy`) run only through `model_adapters/cli_agents.py`: no tools, empty temp cwd, no user MCP/settings/hooks, no API keys in env, document text via stdin. Never add a tool or a writable dir.
 12. "Auto" may route to cloud models only when `cloud_enabled` is on; bulk groups stay local by default. All model choice goes through `models.resolve()`.
 14. Role "server" never computes: any endpoint that runs a model, parses a PDF or renders must call `require_compute()` first (api/internal.py). Workers reach data only through `db`/`files` (remote mode) — never open `settings.db_path` directly in pipeline code.
 15. Visualizations are anchored to source blocks; `optimize._store` carries them to the new unit ids (never deletes them). Async FastAPI handlers must not touch SQLite or disk directly (`asyncio.to_thread`): on the server a blocked loop deadlocks workers' remote transactions.

@@ -53,20 +53,23 @@ def test_unsupported_schema_falls_back_to_response_format(monkeypatch):
     ad = OpenAICompatAdapter("http://x/v1", "m", "local_text")
     monkeypatch.setattr(ad._client, "post", lambda url, json: (sent.append(json), R())[1])
     ok = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"], "additionalProperties": False}
-    ad.chat(ChatRequest("s", "u", json_schema=ok, thinking=True))
+    ad.chat(ChatRequest("s", "u", json_schema=ok, thinking=True, local_reasoning_budget=384))
     ad.chat(ChatRequest("s", "u", json_schema={"type": "object", "properties": {"a": {"pattern": "x"}}, "required": ["a"]}))
     assert "grammar" in sent[0] and "response_format" not in sent[0] and "</think>" in sent[0]["grammar"]
+    assert sent[0]["reasoning_budget_tokens"] == 384 and "reasoning_budget_tokens" not in sent[1]
     assert "response_format" in sent[1] and "grammar" not in sent[1]
     remote = OpenAICompatAdapter("http://x/v1", "m", "premium", local_llamacpp=False)
     monkeypatch.setattr(remote._client, "post", lambda url, json: (sent.append(json), R())[1])
-    remote.chat(ChatRequest("s", "u", json_schema=ok))
-    assert "response_format" in sent[2]
+    remote.chat(ChatRequest("s", "u", json_schema=ok, thinking=True, local_reasoning_budget=384))
+    assert "response_format" in sent[2] and "reasoning_budget_tokens" not in sent[2]
 
 
 def test_cache_key_depends_on_decoding_only_for_schema_requests():
     from axiom.orchestration.llm import _cache_key
     sch = ChatRequest("s", "u", json_schema={"type": "string"})
     txt = ChatRequest("s", "u")
+    capped = ChatRequest("s", "u", json_schema=sch.json_schema, local_reasoning_budget=384)
+    assert _cache_key("m", "t", "v", sch) != _cache_key("m", "t", "v", capped)
     assert _cache_key("m", "t", "v", sch, "gbnf-latex-v1") != _cache_key("m", "t", "v", sch, "")
     assert _cache_key("m", "t", "v", txt, "gbnf-latex-v1") == _cache_key("m", "t", "v", txt, "")  # transcriptions keep their cache
 

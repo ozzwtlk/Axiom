@@ -18,6 +18,7 @@ import os
 import re
 import threading
 from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -97,6 +98,11 @@ def get_adapter(model: str) -> ChatAdapter:
             m = mid.split(":", 1)[1]
             ad = CodexAdapter(None if m == "default" else m, timeout=settings.llm_timeout_s)
             _sems[mid] = threading.Semaphore(max(settings.subscription_concurrency, settings.parallel_concurrency))
+        elif mid.startswith("antigravity:"):
+            from axiom.model_adapters.cli_agents import AntigravityAdapter
+            m = mid.split(":", 1)[1]
+            ad = AntigravityAdapter(None if m == "default" else m, timeout=settings.llm_timeout_s)
+            _sems[mid] = threading.Semaphore(max(settings.subscription_concurrency, settings.parallel_concurrency))
         elif mid == "api:anthropic" and os.environ.get("ANTHROPIC_API_KEY"):
             from axiom.model_adapters.anthropic import AnthropicAdapter
             ad = AnthropicAdapter(os.environ["ANTHROPIC_API_KEY"], settings.premium_model)
@@ -123,6 +129,8 @@ def _cache_key(model: str, task: str, prompt_version: str, req: ChatRequest, dec
                  str(req.max_tokens)) + ((decoding,) if decoding and req.json_schema else ()):
         h.update(part.encode())
         h.update(b"\x00")
+    if req.local_reasoning_budget is not None:
+        h.update(f"local-reasoning-budget:{req.local_reasoning_budget}\0".encode())
     for im in req.images:
         h.update(hashlib.sha256(im.png).digest())
     return h.hexdigest()
@@ -277,9 +285,9 @@ def call_json(task: str, model: "str | models.Route", req: ChatRequest, prompt_v
         mid = chain[i]
         r = req
         if errors:
-            r = ChatRequest(req.system, req.user_text + "\n\nYour previous answer was rejected by the validator: "
-                            + errors[-1][:800] + "\nReturn a corrected answer.", req.images, req.json_schema,
-                            req.max_tokens, 0.2 if _canon(mid) == "local" else req.temperature, req.thinking)
+            r = replace(req, user_text=req.user_text + "\n\nYour previous answer was rejected by the validator: "
+                        + errors[-1][:800] + "\nReturn a corrected answer.",
+                        temperature=0.2 if _canon(mid) == "local" else req.temperature)
         try:
             res, cached = call(task, mid, r, prompt_version, doc_id=doc_id, profile=profile)
         except (BudgetExceeded, AdapterUnavailable) as e:
@@ -296,6 +304,8 @@ def call_json(task: str, model: "str | models.Route", req: ChatRequest, prompt_v
             i += 1
             continue
         try:
+            if res.finish_reason == "length":
+                raise ValidationFailed("token limit reached; keep the answer concise and finish the JSON")
             value = validate(parse_json(res.text))
             return value, {"model": res.model, "model_id": _canon(mid), "model_class": _metering_class(_canon(mid), mid),
                            "attempt": i + 1, "cached": cached, "fallback": fell_back,

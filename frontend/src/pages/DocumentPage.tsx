@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { ankiUrl, blockImageUrl, coverUrl, getDocument, getMastery, getProgress, getStudyCards, MOCK, pageImageUrl, processDocument, pushToAnki, queueAnki, queueCover, restructureDocument } from "../api/client";
+import { ankiUrl, blockImageUrl, coverUrl, getDocument, getMastery, getProgress, getStudyCards, MOCK, pageImageUrl, processDocument, pushToAnki, queueAnki, queueCover, renameDocument, restructureDocument, suggestDocumentTitle } from "../api/client";
 import { Md } from "../components/Md";
 import { ModelPicker } from "../components/ModelPicker";
 import type { DocumentDetail, Profile, ProgressReport } from "../api/types";
@@ -33,6 +33,13 @@ export function DocumentPage() {
   const premiumRun = procModel !== "auto" && procModel !== "local";
   const [submitting, setSubmitting] = useState(false);
   const [coverSubmitting, setCoverSubmitting] = useState(false);
+  const [titleDraft, setTitleDraft] = useState<string | null>(null);
+  const [titleBusy, setTitleBusy] = useState(false);
+  const [titleStatus, setTitleStatus] = useState("");
+  useEffect(() => {
+    setTitleDraft(null);
+    setTitleStatus("");
+  }, [docId]);
   const [kick, setKick] = useState(0); // forces polling right after submitting
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set());
   const [mastery, setMastery] = useState<Record<string, number>>({});
@@ -109,6 +116,8 @@ export function DocumentPage() {
   const firstOpen = doc.chapters.flatMap((c) => c.sections).find((s) => isOpenable(s.status));
   const pct = doc.chapters_total ? Math.round((100 * doc.chapters_done) / doc.chapters_total) : 0;
   const unprocessed = doc.chapters.filter((c) => !c.completed).map((c) => c.number);
+  const outlineJob = progress?.jobs.filter((j) => j.kind === "outline").at(-1);
+  const outlineBusy = outlineJob?.status === "pending" || outlineJob?.status === "running";
   const coverJob = progress?.jobs.filter((j) => j.kind === "cover").at(-1);
   const coverPending = coverSubmitting || coverJob?.status === "pending" || coverJob?.status === "running";
   const onStarted = () => {
@@ -126,25 +135,72 @@ export function DocumentPage() {
         <div>
           <span className="eyebrow">Textbook</span>
           <h1>{doc.title}</h1>
+          {!MOCK && (titleDraft === null ? (
+            <button type="button" className="link-btn small" onClick={() => {
+              setTitleDraft(doc.title);
+              setTitleStatus("");
+            }}>Edit title</button>
+          ) : (
+            <form aria-label="Edit book title" onSubmit={async (e) => {
+              e.preventDefault();
+              setTitleBusy(true);
+              setTitleStatus("");
+              try {
+                const { title } = await renameDocument(doc.id, titleDraft);
+                setDoc((d) => d?.id === doc.id ? { ...d, title } : d);
+                setTitleDraft(null);
+              } catch (e) {
+                setTitleStatus((e as Error).message);
+              } finally {
+                setTitleBusy(false);
+              }
+            }}>
+              <label className="field">Book title
+                <input value={titleDraft} required maxLength={300} disabled={titleBusy}
+                  onChange={(e) => setTitleDraft(e.target.value)} />
+              </label>
+              <div className="doc-actions">
+                <button className="btn btn-sm" type="submit" disabled={titleBusy || !titleDraft.trim()}>Save title</button>
+                <button className="btn btn-quiet btn-sm" type="button" disabled={titleBusy} onClick={async () => {
+                  setTitleBusy(true);
+                  setTitleStatus("");
+                  try {
+                    const { title } = await suggestDocumentTitle(doc.id);
+                    if (title) setTitleDraft(title);
+                    else setTitleStatus("No better title found in the PDF metadata or filename. You can still edit it.");
+                  } catch (e) {
+                    setTitleStatus((e as Error).message);
+                  } finally {
+                    setTitleBusy(false);
+                  }
+                }}>Suggest title</button>
+                <button className="btn btn-quiet btn-sm" type="button" disabled={titleBusy} onClick={() => setTitleDraft(null)}>Cancel</button>
+              </div>
+              {titleStatus && <p className="small muted" role="status">{titleStatus}</p>}
+            </form>
+          ))}
           <div className="doc-hero-meta">
             {doc.page_count} pages · {doc.chapters.length} chapters ·{" "}
             <button
               type="button"
               className="link-btn"
-              title="Read the chapters and sections from the PDF outline again (only before processing starts)"
+              disabled={outlineBusy}
+              title="Check the PDF outline, then scan pages with the local vision model if needed (before processing)"
               onClick={async () => {
                 setErr(null);
                 try {
                   const r = await restructureDocument(doc.id);
+                  if (r.job_id) setKick(3);
                   await refresh();
-                  if (!r.changed) setErr("The PDF has no usable outline; the document stays one section.");
                 } catch (e) {
                   setErr(e instanceof Error ? e.message : String(e));
                 }
               }}
             >
-              re-read outline
+              {outlineJob?.status === "pending" ? "Contents scan queued…" :
+                outlineBusy ? "Scanning for contents…" : "re-read outline"}
             </button>
+            {outlineJob?.status === "failed" && <p className="small error">{typeof outlineJob.error === "string" ? outlineJob.error.split("\n")[0] : "Contents scan failed."}</p>}
           </div>
           <div className="doc-hero-progress">
             <div className="bar" aria-label={`${doc.chapters_done} of ${doc.chapters_total} chapters ready`}>

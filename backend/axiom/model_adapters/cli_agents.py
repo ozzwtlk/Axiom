@@ -1,13 +1,15 @@
-"""Subscription agents as model backends: Claude Code (`claude -p`) and Codex (`codex exec`).
+"""Subscription agents as model backends: Claude Code (`claude -p`), Codex (`codex exec`) and Google Antigravity
+(`agy` headless stream-json).
 
 These are the vendors' own CLIs, used through their documented non-interactive modes, signed in with the user's
-own subscription (claude.ai / ChatGPT login). AXIOM never reads or copies their credentials and never calls private
+own subscription (claude.ai / ChatGPT / Google login). AXIOM never reads or copies their credentials and never calls private
 endpoints. Subscription plans have usage limits, so AXIOM meters every call and enforces a daily cap
 (`AXIOM_SUBSCRIPTION_DAILY_LIMIT`); bulk work (transcription, optimization) stays on the local model by default.
 
-Both CLIs are *tool-using agents*, and the prompts contain text from an untrusted PDF. Every call therefore runs
+All three CLIs are *tool-using agents*, and the prompts contain text from an untrusted PDF. Every call therefore runs
   * with all tools disabled (Claude Code: `--tools ""`; Codex: shell/exec/browser/computer/apps/plugins/hooks
-    features off, web search disabled, read-only sandbox),
+    features off, web search disabled, read-only sandbox; Antigravity: a private text-only agent with an empty
+    tool allowlist, strict permissions with deny rules, and the terminal sandbox),
   * in a fresh, empty temporary working directory that is deleted afterwards,
   * without the user's MCP servers, settings, hooks, skills or project instructions,
   * without session persistence,
@@ -20,10 +22,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from axiom.model_adapters.base import AdapterUnavailable, ChatRequest, ChatResult
@@ -40,9 +44,10 @@ def _env() -> dict[str, str]:
     return env
 
 
-def _run(args: list[str], stdin: str, cwd: str, timeout: float) -> subprocess.CompletedProcess:
+def _run(args: list[str], stdin: str, cwd: str, timeout: float, env: dict | None = None) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(args, input=stdin, capture_output=True, text=True, cwd=cwd, env=_env(),
+        return subprocess.run(args, input=stdin, capture_output=True, text=True, cwd=cwd,
+                              env=_env() if env is None else env,
                               timeout=timeout, start_new_session=True)
     except FileNotFoundError as e:
         raise AdapterUnavailable(f"{args[0]} is not installed") from e
@@ -177,3 +182,116 @@ class CodexAdapter:
             tail = "\n".join((r.stderr or r.stdout or "").strip().splitlines()[-4:])
             raise AdapterUnavailable(f"{self.name}: {tail[:300] or 'no output'}")
         return ChatResult(text.strip(), self.name, None, None, time.monotonic() - t0, "stop")
+
+
+def _agy_env(home: Path) -> dict:
+    env = _env()
+    # Linux agy keeps its login in the OS credential store (fallback under XDG_CONFIG_HOME).
+    # Its settings, plugins, hooks, MCP configuration and transcripts live under HOME/.gemini.
+    env.setdefault("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    env["HOME"] = str(home)
+    for key in ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        env.pop(key, None)
+    return env
+
+
+@lru_cache(maxsize=8)
+def _agy_model_list(binary: str, _minute: int) -> tuple[tuple[tuple[str, str], ...], str]:
+    if not shutil.which(binary):
+        return (), "agy CLI not found"
+    try:
+        with tempfile.TemporaryDirectory(prefix="axiom-agy-models-") as cwd:
+            r = subprocess.run([binary, "models"], capture_output=True, text=True, timeout=12, env=_agy_env(Path(cwd)),
+                               cwd=cwd, stdin=subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError):
+        return (), "could not list Antigravity models"
+    entries = {}
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            slug, sep, label = line.partition("\t")
+            if sep and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", slug) and label.strip() and slug != "default":
+                entries[slug] = label.strip()
+    if entries:
+        return tuple(entries.items()), "signed in"
+    if re.search(r"sign[ -]?in|authenticat|not logged in", r.stdout + r.stderr, re.I):
+        return (), "not signed in — run `agy` once"
+    return (), "could not list Antigravity models — try `agy models`"
+
+
+class AntigravityAdapter:
+    """Use a discovered model slug verbatim, including its reasoning-effort suffix."""
+
+    model_class = "premium"
+    supports_vision = False
+    kind = "subscription"
+    decoding = "agy-text-json-v1"
+    _DENY = ("read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "command(*)", "unsandboxed(*)",
+             "mcp(*)")
+    SETTINGS = {"toolPermission": "strict", "permissions": {"allow": [], "ask": [], "deny": list(_DENY)},
+                "enableTerminalSandbox": True, "allowNonWorkspaceAccess": False, "disableSlashCommands": True,
+                "artifactReviewPolicy": "asks-for-review", "trustedWorkspaces": [], "modelProvider": "",
+                "historySize": 0, "agentMode": "", "useG1Credits": False}
+    AGENT = ("---\nname: axiom-text\ndescription: Text-only study assistant\n"
+             "tools: []\nsubagent: false\n---\nAnswer from the provided text without tools.\n")
+
+    def __init__(self, model: str | None = None, binary: str = "agy", timeout: float = 900):
+        self.model = model
+        self.binary = binary
+        self.timeout = timeout
+        self.name = f"antigravity:{model or 'default'}"
+
+    def installed(self) -> bool:
+        return shutil.which(self.binary) is not None
+
+    def model_list(self) -> dict[str, str]:
+        return dict(_agy_model_list(self.binary, int(time.monotonic() // 60))[0])
+
+    def login_status(self) -> dict:
+        entries, detail = _agy_model_list(self.binary, int(time.monotonic() // 60))
+        return {"installed": self.installed(), "logged_in": bool(entries), "detail": detail}
+
+    def chat(self, req: ChatRequest) -> ChatResult:
+        if req.images:
+            raise AdapterUnavailable(f"{self.name} cannot read images here; transcription stays on the local model")
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix="axiom-agy-") as tmp:
+            home = Path(tmp) / "home"
+            agent_dir = home / ".gemini/config/agents/axiom-text"
+            agent_dir.mkdir(parents=True)
+            (agent_dir / "agent.md").write_text(self.AGENT, encoding="utf-8")
+            cwd = Path(tmp) / "workspace"
+            cwd.mkdir()
+            # Stream JSON keeps the document text out of argv. An effort flag would override the selected variant.
+            args = [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
+                    "--agent", "axiom-text", "--disable-slash-commands", "--sandbox", "--settings",
+                    json.dumps(self.SETTINGS)]
+            if self.model:
+                args += ["--model", self.model]
+            instructions = req.system or ""
+            if req.json_schema is not None:
+                # agy's structured-output mode depends on its finish tool. Keep the agent tool-free and
+                # let AXIOM's normal JSON parsing and validation handle the returned text.
+                instructions += "\nReturn exactly one JSON value matching this schema, with no prose or code fences:\n"
+                instructions += json.dumps(req.json_schema, ensure_ascii=False)
+            prompt = (("Instructions:\n" + instructions + "\n\n") if instructions else "") + req.user_text
+            stdin = json.dumps({"event": "user", "message": {"content": [{"type": "text", "text": prompt}]}}) + "\n"
+            r = _run(args, stdin, str(cwd), self.timeout, env=_agy_env(home))
+        for line in reversed(r.stdout.splitlines()):
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
+                d = event["result"]
+                break
+        else:
+            raise AdapterUnavailable(f"{self.name}: {(r.stderr or 'no result from agy').strip()[:300]}")
+        if r.returncode or d.get("status") != "SUCCESS":
+            raise AdapterUnavailable(f"{self.name}: {str(d.get('error') or r.stderr.strip() or d.get('status'))[:300]}")
+        text = json.dumps(d["structured_output"]) if d.get("structured_output") is not None else d.get("response", "")
+        if not str(text).strip():
+            raise AdapterUnavailable(f"{self.name}: empty response")
+        u = d.get("usage") or {}
+        out_tok = (u.get("output_tokens") or 0) + (u.get("thinking_tokens") or 0)
+        return ChatResult(str(text).strip(), self.name, u.get("input_tokens"), out_tok or None,
+                          time.monotonic() - t0, "stop")

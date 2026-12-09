@@ -82,7 +82,8 @@ def test_faithfulness_reverts_contradictions_and_flags_dropped_conditions(tmp_db
               _unit("Rotations preserve lengths.", ["b2"], fast="Rotations keep lengths.")])
 
     def verdicts(req):
-        assert "SOURCE" in req.user_text and req.thinking  # independent check runs with reasoning
+        assert "SOURCE" in req.user_text and req.thinking
+        assert 0 < req.local_reasoning_budget < req.max_tokens < 4096
         return {"problems": [
             {"unit": "U1", "field": "text", "verdict": "contradicted", "claim": "SO(3) is the set of all orthogonal",
              "explanation": "O(3) vs SO(3) conflated", "source_evidence": "form O(3)"},
@@ -100,6 +101,24 @@ def test_faithfulness_reverts_contradictions_and_flags_dropped_conditions(tmp_db
     assert u[2]["verification"]["status"] == "verified"
     assert db.q1("SELECT status FROM coverage WHERE block_id='b0'")["status"] == "preserved"
     assert audit_section("d-s1.1")["ok"]
+
+
+def test_faithfulness_leaves_truncated_verdict_unchecked(tmp_db, fake, monkeypatch):
+    from axiom.verification.faithfulness import verify_section
+    _section([("paragraph", "Source.")], [_unit("Rewrite.", ["b0"])])
+    adapter = fake({})
+    budgets = []
+
+    def truncated(req):
+        budgets.append(req.local_reasoning_budget)
+        return ChatResult('{"problems": []}', adapter.name, 1, 1, 0.0, "length")
+
+    monkeypatch.setattr(adapter, "chat", truncated)
+    stats = verify_section("d-s1.1")
+    assert stats["failed_batches"] == 1 and stats["units_checked"] == 0
+    assert len(budgets) == 2 and budgets[0] == budgets[1] and budgets[0] > 0
+    unit = json.loads(db.q1("SELECT data FROM units")["data"])
+    assert unit["verification"]["status"] == "unchecked" and unit["text_md"] == "Rewrite."
 
 
 def test_faithfulness_drops_only_the_bad_fast_version(tmp_db, fake):

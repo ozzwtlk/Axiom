@@ -12,7 +12,8 @@ from axiom.model_adapters.base import ChatRequest
 from axiom.orchestration import llm, models
 from axiom.storage import db
 
-PROMPT_VERSION = "study-cards-v6"
+PROMPT_VERSION = "study-cards-v7"
+MAX_SOURCES = 4
 REVIEW_VERSION = "study-review-v4"
 PER_BATCH = 3
 
@@ -25,7 +26,7 @@ class Card(BaseModel):
     kind: Literal["concept", "ansatz", "derivation", "figure", "sanity_check"]
     question: str = Field(min_length=20, max_length=600)
     answer: str = Field(min_length=15, max_length=1000)
-    sources: list[str] = Field(min_length=1, max_length=4)
+    sources: list[str] = Field(min_length=1, max_length=MAX_SOURCES)
     figure: str | None = None
 
 
@@ -71,26 +72,35 @@ def generate(section_id: str, model: str | None) -> dict:
         # Keep the wire schema in the LaTeX-tolerant GBNF subset; richer bounds are checked in Python.
         item = {"kind": {"type": "string", "enum": ["concept", "ansatz", "derivation", "figure", "sanity_check"]},
                 "question": {"type": "string"}, "answer": {"type": "string"},
-                "sources": {"type": "array", "items": {"type": "string", "enum": list(unit_ids)}, "minItems": 1, "maxItems": 4},
+                "sources": {"type": "array", "items": {"type": "string", "enum": list(unit_ids)}, "minItems": 1, "maxItems": MAX_SOURCES},
                 "figure": {"type": "string", "enum": ["", *figure_ids]}}
         schema = {"type": "object", "additionalProperties": False, "required": ["cards"], "properties": {
             "cards": {"type": "array", "maxItems": PER_BATCH, "items": {
                 "type": "object", "additionalProperties": False, "properties": item, "required": list(item)}}}}
 
         def validate(obj):
-            cards = []
+            cards, problems = [], []
             draft = Draft.model_validate(obj).cards
             for item in draft:
+                if isinstance(item, dict) and isinstance(item.get("sources"), list):
+                    # Models (esp. CLI agents, which ignore maxItems) over-cite; keep the first few distinct IDs.
+                    item = {**item, "sources": list(dict.fromkeys(item["sources"]))[:MAX_SOURCES]}
                 try:
                     card = Card.model_validate(item)
-                except ValidationError:
+                except ValidationError as e:
+                    problems.append("; ".join(f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()))
                     continue
-                if not set(card.sources) <= unit_ids.keys() or (card.kind == "figure" and card.figure not in figure_ids):
+                if not set(card.sources) <= unit_ids.keys():
+                    problems.append(f"unknown source IDs {sorted(set(card.sources) - unit_ids.keys())}")
+                    continue
+                if card.kind == "figure" and card.figure not in figure_ids:
+                    problems.append("figure card without a listed fN figure ID")
                     continue
                 figure = figure_ids.get(card.figure) if card.kind == "figure" else None
                 cards.append(card.model_copy(update={"sources": [unit_ids[s] for s in card.sources], "figure": figure}))
             if draft and not cards:
-                raise ValueError("No usable card. Keep within 600/1000 characters for question/answer and cite only listed IDs.")
+                raise ValueError("No usable card: " + " | ".join(problems)[:500] + f". Questions need 20-600 and "
+                                 f"answers 15-1000 characters; cite 1-{MAX_SOURCES} listed uN IDs.")
             return cards
 
         route = models.resolve("anki", model, profile="economy")
@@ -105,7 +115,7 @@ def generate(section_id: str, model: str | None) -> dict:
             "figure number. Do not depend on another card or the textbook. For derivations give the starting point "
             "and target, not the sequence of steps. Ask one thing in at most 65 words, "
             "and answer in at most 90 words or three short derivation steps. "
-            "Use Markdown with $math$. Cite listed uN identifiers. Set figure to its fN identifier or an empty string. "
+            "Use Markdown with $math$. Cite the one to four most relevant listed uN identifiers. Set figure to its fN identifier or an empty string. "
             "Return fewer cards or none rather than low-value or speculative cards.",
             data, json_schema=schema, max_tokens=2300), PROMPT_VERSION, validate, doc_id=sec["doc_id"])
         keep = []

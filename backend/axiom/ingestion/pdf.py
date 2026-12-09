@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from pathlib import Path
 import pymupdf
 
 from axiom.config import settings
+from axiom.ingestion.titles import best_title
 from axiom.storage import db, files
 
 CHAPTER_RE = re.compile(r"^\s*(?:CHAPTER|Chapter)\s+(\d+)\s*[:.\-–]?\s*(.*)$")
@@ -247,16 +249,26 @@ def _starts_before(page: int, y, spage: int, sy) -> bool:
     return y is not None and sy is not None and sy - y > 90
 
 
-def read_structure(pdf: pymupdf.Document) -> list[OutlineChapter]:
+def read_structure(pdf: pymupdf.Document, *, vision_doc_id: str | None = None) -> list[OutlineChapter]:
     outline = parse_outline(pdf.get_toc(False), pdf.page_count, pdf)
     if len(outline) > 1:
         return outline
     from axiom.ingestion.contents import printed_contents
 
+    recovered = _structure_from_contents(pdf.page_count, printed_contents(pdf))
+    if recovered:
+        return recovered
+    if vision_doc_id is not None:
+        from axiom.ingestion.vision_contents import find_contents
+        return _structure_from_contents(pdf.page_count, find_contents(pdf, vision_doc_id)) or outline
+    return outline
+
+
+def _structure_from_contents(page_count, located) -> list[OutlineChapter]:
     chapters: list[OutlineChapter] = []
     by_number: dict[int, OutlineChapter] = {}
-    end = pdf.page_count
-    for entry, page, y in printed_contents(pdf):
+    end = page_count
+    for entry, page, y in located:
         if not entry.number:
             end = page - 1
             break
@@ -275,9 +287,9 @@ def read_structure(pdf: pymupdf.Document) -> list[OutlineChapter]:
             chapters.append(chapter)
             by_number[number] = chapter
     if sum(max(1, len(c.sections)) for c in chapters) < 2:
-        return outline
+        return []
     if any(a.page_start >= b.page_start for a, b in zip(chapters, chapters[1:])):
-        return outline  # extraction currently assigns a physical page to one chapter
+        return []  # extraction currently assigns a physical page to one chapter
     for i, ch in enumerate(chapters):
         ch.page_end = max(ch.page_start, chapters[i + 1].page_start - 1 if i + 1 < len(chapters) else end)
         ch.sections = [s for s in ch.sections if ch.page_start <= s.page_start <= ch.page_end]
@@ -320,8 +332,7 @@ def import_pdf(src: Path, title: str | None = None) -> str:
         dst.chmod(0o444)
     files.publish(f"docs/{doc_id}/original.pdf")  # worker: the server keeps the original
     pdf = pymupdf.open(dst)
-    meta_title = (pdf.metadata or {}).get("title") or ""
-    doc_title = title or meta_title or src.stem
+    doc_title = title or best_title(pdf, src.name)
     chapters = read_structure(pdf)
     if not chapters:  # neither bookmarks nor a reliable printed contents table
         chapters = [OutlineChapter(1, doc_title, 1, pdf.page_count,
@@ -350,24 +361,59 @@ def _insert_structure(c, doc_id: str, chapters: list[OutlineChapter]) -> None:
             )
 
 
-def restructure(doc_id: str, force: bool = False) -> dict:
-    """Read the outline again (after the outline parser improved). Only for documents nothing was extracted from
-    yet, unless `force`: then all derived data of the document (blocks, units, jobs, ...) is discarded."""
-    d = db.q1("SELECT title, page_count FROM documents WHERE id=?", (doc_id,))
+def _check_restructure(c, doc_id, force=False, job_id=""):
+    d = c.execute("SELECT meta FROM documents WHERE id=?", (doc_id,)).fetchone()
     if not d:
         raise KeyError(doc_id)
-    n_blocks = db.q1("SELECT COUNT(*) n FROM blocks WHERE doc_id=?", (doc_id,))["n"]
+    n_blocks = c.execute("SELECT COUNT(*) n FROM blocks WHERE doc_id=?", (doc_id,)).fetchone()["n"]
     if n_blocks and not force:
         raise RuntimeError(f"{n_blocks} blocks were already extracted; pass force to discard them")
-    pdf = open_pdf(doc_id)
-    chapters = read_structure(pdf)
-    if not chapters:
+    if c.execute("SELECT 1 FROM jobs WHERE doc_id=? AND id!=? AND status IN ('pending','running')",
+                 (doc_id, job_id)).fetchone():
+        raise RuntimeError("Wait for queued or running jobs on this book to finish before restructuring it")
+    return d
+
+
+def restructure(doc_id: str, force: bool = False, *, vision: bool = False, job_id: str = "") -> dict:
+    """Re-read the outline without holding a database transaction while rendering or calling the model."""
+    with db.connect() as c:
+        _check_restructure(c, doc_id, force, job_id)
+    with open_pdf(doc_id) as pdf:
+        chapters = read_structure(pdf, vision_doc_id=doc_id if vision else None)
+    if sum(max(1, len(ch.sections)) for ch in chapters) < 2:
         return {"chapters": 0, "changed": False}
+    return _apply_structure(doc_id, chapters, force=force, job_id=job_id)
+
+
+def attach_upright_scan(doc_id: str, path: Path) -> dict:
+    """Attach a prepared upright/split scan with a checked outline, keeping the original PDF immutable."""
+    with db.connect() as c:
+        d = _check_restructure(c, doc_id)
+        if working_scan(d):
+            raise RuntimeError("An upright scan is already attached")
+    with pymupdf.open(path) as pdf:
+        chapters = read_structure(pdf)
+        page_count = pdf.page_count
+    if len(chapters) < 2:
+        raise ValueError("The prepared scan must have a checked chapter outline")
+    rel = f"docs/{doc_id}/upright.pdf"
+    dst = settings.doc_dir(doc_id) / "upright.pdf"
+    shutil.copyfile(path, dst)
+    files.publish(rel)
+    return _apply_structure(doc_id, chapters, page_count=page_count)
+
+
+def _apply_structure(doc_id, chapters, *, force=False, job_id="", page_count=None):
+    from axiom.orchestration.llm import check_job
+    check_job()
     with db.connect(immediate=True) as c:
-        if not c.execute("SELECT 1 FROM documents WHERE id=?", (doc_id,)).fetchone():
-            raise KeyError(doc_id)
-        if c.execute("SELECT 1 FROM jobs WHERE doc_id=? AND status='running'", (doc_id,)).fetchone():
-            raise RuntimeError("Wait for running jobs to finish before restructuring this document")
+        d = _check_restructure(c, doc_id, force, job_id)
+        if page_count is not None:
+            if working_scan(d):
+                raise RuntimeError("An upright scan is already attached")
+            meta = json.loads(d["meta"] or "{}")
+            c.execute("UPDATE documents SET page_count=?,meta=? WHERE id=?",
+                      (page_count, db.jdump(dict(meta, upright_scan=True)), doc_id))
         secs = [r["id"] for r in c.execute("SELECT id FROM sections WHERE doc_id=?", (doc_id,)).fetchall()]
         marks = ",".join("?" * len(secs)) or "NULL"
         for t in ("units", "coverage", "notation", "concepts", "study_cards"):
@@ -376,12 +422,17 @@ def restructure(doc_id: str, force: bool = False) -> dict:
         c.execute("DELETE FROM exercises WHERE doc_id=?", (doc_id,))
         c.execute("DELETE FROM visualizations WHERE doc_id=?", (doc_id,))
         c.execute("DELETE FROM blocks WHERE doc_id=?", (doc_id,))
-        c.execute("DELETE FROM jobs WHERE doc_id=? AND status!='running'", (doc_id,))
+        c.execute("DELETE FROM jobs WHERE doc_id=? AND id!=? AND kind!='cover' AND status!='running'", (doc_id, job_id))
         c.execute("DELETE FROM sections WHERE doc_id=?", (doc_id,))
         c.execute("DELETE FROM chapters WHERE doc_id=?", (doc_id,))
         _insert_structure(c, doc_id, chapters)
     return {"chapters": len(chapters), "sections": sum(len(ch.sections) for ch in chapters), "changed": True}
 
 
+def working_scan(row) -> bool:
+    return bool(row and json.loads(row["meta"] or "{}").get("upright_scan"))
+
+
 def open_pdf(doc_id: str) -> pymupdf.Document:
-    return pymupdf.open(files.fetch(f"docs/{doc_id}/original.pdf"))
+    name = "upright.pdf" if working_scan(db.q1("SELECT meta FROM documents WHERE id=?", (doc_id,))) else "original.pdf"
+    return pymupdf.open(files.fetch(f"docs/{doc_id}/{name}"))

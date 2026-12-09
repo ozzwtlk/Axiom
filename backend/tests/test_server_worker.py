@@ -97,6 +97,8 @@ def test_compute_is_forwarded_to_a_connected_worker(remote):
                                       additional_headers={"Authorization": f"Bearer {TOKEN}"}) as ws:
             await ws.send(json.dumps({"type": "hello", "name": "laptop", "info": {},
                                       "models": {"models": [{"id": "claude-code:sonnet", "label": "Sonnet",
+                                                             "kind": "subscription", "available": True},
+                                                            {"id": "antigravity:gemini-4-neon-low", "label": "Neon",
                                                              "kind": "subscription", "available": True}]}}))
             ready.set()
             msg = json.loads(await ws.recv())
@@ -121,6 +123,9 @@ def test_compute_is_forwarded_to_a_connected_worker(remote):
     time.sleep(0.5)
     w = httpx.get(url + "/api/workers").json()
     assert w["effective"] is None and not w["workers"][0]["online"]  # disconnected → offline, nothing hangs
+    slug = "antigravity:gemini-4-neon-low"
+    r = httpx.put(url + "/api/settings/routing", json={"groups": {"hint": slug}})
+    assert r.status_code == 200 and r.json()["groups"]["hint"] == slug
 
 
 def test_upload_goes_to_the_inbox_until_a_machine_imports_it(server):

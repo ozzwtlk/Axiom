@@ -33,7 +33,7 @@ PROFILES: dict[str, ProfileConfig] = {
 class Settings:
     data_dir: Path = field(default_factory=lambda: Path(_env("AXIOM_DATA_DIR", str(REPO_ROOT / "data"))))
     local_llm_url: str = field(default_factory=lambda: _env("AXIOM_LOCAL_LLM_URL", "http://127.0.0.1:8081/v1"))
-    local_model_name: str = field(default_factory=lambda: _env("AXIOM_LOCAL_MODEL", "qwen3.6-35b-a3b-q4kxl"))
+    local_model_name: str = field(default_factory=lambda: _env("AXIOM_LOCAL_MODEL", "qwen4-35b-a3b-q4kxl"))
     local_concurrency: int = field(default_factory=lambda: int(_env("AXIOM_LOCAL_CONCURRENCY", "2")))
     premium_provider: str = field(default_factory=lambda: _env("AXIOM_PREMIUM_PROVIDER", "anthropic"))
     premium_model: str = field(default_factory=lambda: _env("AXIOM_PREMIUM_MODEL", "claude-sonnet-5-5"))

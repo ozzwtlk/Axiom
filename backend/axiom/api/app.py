@@ -23,6 +23,7 @@ from axiom.api.schemas import (AskRequest, HintRequest, AskResponse, ChapterSumm
                                ExerciseSummary, Flag, HintResponse, ProgressReport, SearchHit, SectionSummary,
                                SectionView, SourceBlock, StageCount, Unit, UnitSource)
 from axiom.config import REPO_ROOT, settings
+from axiom.ingestion.titles import MAX_TITLE_LENGTH, best_title, clean_title
 from axiom.storage import db
 
 log = logging.getLogger("axiom.api")
@@ -58,6 +59,10 @@ class ModelChoice(BaseModel):
 class JobUpdate(BaseModel):
     action: Literal["model", "move_first", "abort", "restart"]
     model: str | None = None
+
+
+class DocumentTitleUpdate(BaseModel):
+    title: str
 
 
 class RoutingUpdate(BaseModel):
@@ -236,7 +241,8 @@ def create_app(start_worker: bool = True) -> FastAPI:
         if not (file.filename or "").lower().endswith(".pdf"):
             raise HTTPException(400, "only PDF files are supported")
         if role() == "server":  # store now; a computing machine imports it as soon as one is connected
-            safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(file.filename).name)[:120]
+            stem = re.sub(r"[^\w. -]+", "_", Path(file.filename).stem)
+            safe = stem.encode()[:220].decode(errors="ignore") + ".pdf"  # leave room for the inbox prefix
             await asyncio.to_thread(_store_in_inbox, file.file, safe)
             return JSONResponse({"queued": True, "filename": safe}, status_code=202)
         doc_id = await asyncio.to_thread(_import_upload, file.file, Path(file.filename).name)
@@ -285,6 +291,30 @@ def create_app(start_worker: bool = True) -> FastAPI:
                           for s in secs]))
         return DocumentDetail(**_doc_summary(d).model_dump(), chapters=chapters)
 
+    @app.patch("/api/documents/{doc_id}/title")
+    def rename_document(doc_id: str, body: DocumentTitleUpdate):
+        title = " ".join(body.title.split())
+        if not title or len(title) > MAX_TITLE_LENGTH or any(ord(c) < 32 for c in title):
+            raise HTTPException(422, f"title must contain 1–{MAX_TITLE_LENGTH} characters without control codes")
+        with db.connect() as c:
+            if not c.execute("UPDATE documents SET title=? WHERE id=?", (title, doc_id)).rowcount:
+                raise HTTPException(404, "document not found")
+        return {"title": title}
+
+    @app.get("/api/documents/{doc_id}/title-suggestion")
+    def suggest_document_title(doc_id: str):
+        row = db.q1("SELECT title, filename FROM documents WHERE id=?", (doc_id,))
+        if not row:
+            raise HTTPException(404, "document not found")
+        cleaned = clean_title(row["title"])
+        if cleaned and cleaned != row["title"]:
+            return {"title": cleaned[:MAX_TITLE_LENGTH]}
+        require_compute()
+        from axiom.ingestion.pdf import open_pdf
+        with open_pdf(doc_id) as pdf:
+            title = best_title(pdf, row["filename"])
+        return {"title": title if title != row["title"] else None}
+
     @app.delete("/api/documents/{doc_id}", status_code=204)
     def delete_document(doc_id: str):
         from axiom.storage.library import remove_document
@@ -317,8 +347,11 @@ def create_app(start_worker: bool = True) -> FastAPI:
         """Read the PDF outline again (chapters/sections); refused once text was extracted unless force=true."""
         require_compute()
         from axiom.ingestion.pdf import restructure
+        from axiom.orchestration.jobs import enqueue_outline
         try:
             r = restructure(doc_id, force)
+            if not r["changed"] and not force:
+                r["job_id"] = enqueue_outline(doc_id)
         except KeyError:
             raise HTTPException(404, "document not found")
         except RuntimeError as e:
@@ -473,11 +506,11 @@ def create_app(start_worker: bool = True) -> FastAPI:
 
     @app.get("/api/documents/{doc_id}/pages/{page}/image")
     def page_image(doc_id: str, page: int):
-        from axiom.ingestion.pdf import open_pdf
-        d = db.q1("SELECT page_count FROM documents WHERE id=?", (doc_id,))
+        from axiom.ingestion.pdf import open_pdf, working_scan
+        d = db.q1("SELECT page_count, meta FROM documents WHERE id=?", (doc_id,))
         if not d or not (1 <= page <= d["page_count"]):
             raise HTTPException(404, "page not found")
-        p = settings.doc_dir(doc_id) / "pages" / f"{page:04d}.png"
+        p = settings.doc_dir(doc_id) / ("pages-upright" if working_scan(d) else "pages") / f"{page:04d}.png"
         if not p.exists():
             require_compute()
             p.parent.mkdir(parents=True, exist_ok=True)

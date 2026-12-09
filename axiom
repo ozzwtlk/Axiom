@@ -77,11 +77,13 @@ cmd_start() {
   # 2. local model (optional: reading already-processed books works without it)
   if llm_up; then
     say "Local model already running on :${LLM_PORT}"
-  elif [[ -x "$ROOT/scripts/start-local-llm.sh" ]]; then
-    say "Starting the local model (first start loads ~20 GB, takes a minute)…"
+  elif "$ROOT/scripts/start-local-llm.sh" --check; then
+    say "Starting the local model…"
     start_bg llm "$LOGS/llm.log" "$ROOT/scripts/start-local-llm.sh"
     wait_for llm_up 300 "the local model" "$LOGS/llm.log" \
       || warn "continuing without the local model: you can read processed books, but not process new ones"
+  else
+    warn "local model not installed; run scripts/install-local-llm.sh to install Qwen4"
   fi
 
   # 3. the app (API + background workers + UI)

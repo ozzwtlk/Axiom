@@ -31,6 +31,16 @@ class OpenAICompatAdapter:
         except httpx.HTTPError:
             return False
 
+    def served_model(self) -> str | None:
+        """The model advertised by the running endpoint, not the configured request name."""
+        try:
+            r = self._client.get(self.base_url + "/models", timeout=3)
+            r.raise_for_status()
+            ids = [row["id"] for row in r.json()["data"] if isinstance(row.get("id"), str) and row["id"]]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return self.name if self.name in ids else ids[0] if len(ids) == 1 else None
+
     def chat(self, req: ChatRequest) -> ChatResult:
         content: list[dict] | str
         if req.images:
@@ -46,6 +56,8 @@ class OpenAICompatAdapter:
                       "temperature": req.temperature}
         if self.local_llamacpp:
             body["chat_template_kwargs"] = {"enable_thinking": bool(req.thinking)}
+            if req.thinking and req.local_reasoning_budget is not None:
+                body["reasoning_budget_tokens"] = req.local_reasoning_budget
         if req.json_schema is not None:
             grammar = None
             if self.local_llamacpp:

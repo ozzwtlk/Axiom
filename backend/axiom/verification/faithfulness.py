@@ -23,7 +23,9 @@ from axiom.storage import db
 
 log = logging.getLogger("axiom.faithfulness")
 
-PROMPT_VERSION = "faithful-v3"  # v2: neighbouring blocks as context; v3: study notes, equation notes, AI derivation steps
+PROMPT_VERSION = "faithful-v4"  # concise evidence and bounded local reasoning
+LOCAL_REASONING_BUDGET = 384
+MAX_OUTPUT_TOKENS = 3072
 CONTEXT_CHARS = 700
 MAX_SOURCE_CHARS = 3500
 MAX_UNITS = 6  # units now carry deep dives with derivations and notes: smaller batches
@@ -55,7 +57,7 @@ CONTEXT blocks are the text immediately before/after the cited blocks (a sentenc
 there): a claim supported by CONTEXT is supported, and a source that seems to stop mid-sentence continues in it.
 
 Think it through carefully, then return {"problems": [...]} (an empty list if the rewrite is faithful). For each
-problem quote the offending words from the rewrite in "claim" and the relevant source words in "source_evidence"."""
+problem quote just the relevant phrase in "claim" and "source_evidence" and give a one-sentence explanation."""
 
 
 def _schema(unit_ids: list[str]) -> dict:
@@ -207,12 +209,13 @@ def verify_section(section_id: str, profile: str = "economy", should_stop=lambda
     route = models.resolve("faithfulness", None, profile, local_as="local_text")
     stats = {"units_checked": 0, "verified": 0, "flagged": 0, "reverted": 0, "failed_batches": 0,
              "model_class": "local_text" if route.model == "local_text" else "premium", "model": route.model}
-    for batch in plan_batches(units, blocks):
+    batches = plan_batches(units, blocks)
+    for i, batch in enumerate(batches, 1):
         if should_stop():
             raise InterruptedError
         user, uid = _prompt(batch, blocks)
-        req = ChatRequest(SYSTEM, user, json_schema=_schema(list(uid)), max_tokens=16000, temperature=0.0,
-                          thinking=True)
+        req = ChatRequest(SYSTEM, user, json_schema=_schema(list(uid)), max_tokens=MAX_OUTPUT_TOKENS,
+                          thinking=True, local_reasoning_budget=LOCAL_REASONING_BUDGET)
 
         def validate(d):
             for p in d["problems"]:
@@ -236,6 +239,8 @@ def verify_section(section_id: str, profile: str = "economy", should_stop=lambda
             st = apply_verdicts(u, by_unit.get(u["id"], []), blocks, meta["model"])
             stats["units_checked"] += 1
             stats[st] += 1
+        log.info("faithfulness %s: batch %d/%d checked (%s%s)", section_id, i, len(batches),
+                 meta["model"], ", cached" if meta.get("cached") else "")
     with db.connect(immediate=True) as c:
         llm.check_job()
         for u in units:

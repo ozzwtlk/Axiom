@@ -185,15 +185,19 @@ def _release_jobs(name: str) -> int:
 # ---------------------------------------------------------------- HTTP cache for computed GETs (images)
 def _cache_file(path: str, query: str) -> Path | None:
     parts = path.split("/")
+    revision = ""
     if len(parts) == 7 and parts[2] == "documents" and parts[4] == "pages":
-        row = db.q1("SELECT id AS doc_id FROM documents WHERE id=?", (parts[3],))
+        from axiom.ingestion.pdf import working_scan
+        row = db.q1("SELECT id AS doc_id, meta FROM documents WHERE id=?", (parts[3],))
+        if working_scan(row):
+            revision = "upright:"
     elif len(parts) == 5 and parts[2] == "blocks":
         row = db.q1("SELECT doc_id FROM blocks WHERE id=?", (parts[3],))
     else:
         return None
     if not row:
         return None
-    h = hashlib.sha256(f"{path}?{query}".encode()).hexdigest()
+    h = hashlib.sha256(f"{revision}{path}?{query}".encode()).hexdigest()
     return settings.doc_dir(row["doc_id"]) / "http-cache" / (h + ".bin")
 
 

@@ -2,7 +2,11 @@
 
 Local-first textbook compiler + reader. This document records decisions; keep it current.
 
-## Environment (inspected 2026-11-19)
+## Environment (Qwen3.6 benchmark setup, inspected 2026-11-19)
+
+The current launcher targets Qwen4-35B-A3B (Unsloth UD-Q4_K_XL, two GGUF shards and F16 vision projector)
+with llama.cpp b13024/Vulkan. `scripts/install-local-llm.sh` installs them on the compute PC; the Raspberry Pi
+server still only stores data and forwards compute requests. The measurements below are from the Qwen3.6 setup.
 
 | Resource | Value |
 |---|---|
@@ -30,6 +34,8 @@ Why not a vector DB: structure (document → chapter → section → block) + SQ
 ```
 ingest      copy PDF, hash, read outline → chapters/sections with page ranges      (deterministic)
             missing/flat outline → try a numbered printed contents table, with page offsets checked against headings
+            “re-read outline” can queue a local-only, page-by-page vision search when both methods fail;
+            the scan is applied only after two distinct body chapter openings confirm the page offset
 extract     OCR/text layer → lines with bbox+font size → semantic blocks              (deterministic)
             strip running heads/page numbers, detect display equations by "(n.m)"
             tags, captions, footnotes; score each block for "math suspicion"
@@ -48,7 +54,7 @@ optimize    windows of consecutive blocks (never split equation from its paragra
             + coverage audit (every block mapped), equation integrity, KaTeX parse    (deterministic)
             → ≤2 "diagram" jobs per section on the model in Settings (default Codex), own thread,
               in parallel with the pipeline; a skipped/rejected diagram never fails the section
-verify      independent faithfulness check of every AI-written unit against its     (local LLM, reasoning;
+verify      independent faithfulness check of every AI-written unit against its     (local LLM, capped reasoning;
             source blocks; contradicted text → reverted to the original, contradicted   premium if profile allows)
             fast/deep version, study notes, equation annotation → dropped (AI-added equation steps are
             checked step by step), dropped conditions / unsupported claims → flagged.
@@ -60,7 +66,8 @@ quality     after optimize and verify (verification/quality.py): LaTeX repair / 
 ```
 
 Job graph per chapter: `extract → transcribe(s_i) → optimize(s_i) → verify(s_i)`; `optimize(s_i)` also waits
-for `optimize(s_{i-1})` (its summary is context). A section is readable after `optimize`; `verified` after `verify`.
+for `optimize(s_{i-1})` (its summary is context). Verification has its own worker lane, so a long check does not
+block later rewrites. A section is readable after `optimize`; `verified` after `verify`.
 
 ### Learning features (on demand, cached, always labelled AI-generated)
 | Feature | Evidence / safeguard |
@@ -88,8 +95,9 @@ Each unit has `min_level ∈ {1,2,3}` and optional `fast_md` / `deep_md`. Level 
 
 ### Model routing (orchestration/router.py)
 Routing (`orchestration/models.py`): every LLM task belongs to a group (transcribe, optimize, digest, faithfulness,
-ask, hint, solve, check, quiz, visualize). Model ids: `local`, `claude-code:<alias>`, `codex:<model|default>`,
-`api:anthropic`, `api:openai`. Resolution order: per-request choice (UI picker; no silent fallback) → group setting
+ask, hint, solve, check, quiz, visualize). Model ids: `local`, `claude-code:<alias>`, `codex:<model|default>`, `antigravity:<model|default>`,
+`api:anthropic`, `api:openai`. The computing machine discovers Antigravity slugs via `agy models`, and the
+storage server validates them from registered worker reports. Resolution order: per-request choice (UI picker; no silent fallback) → group setting
 (`meta` key `routing.v1`; falls back to local) → **auto**: token-heavy groups local; short reasoning groups → best
 premium (subscriptions first) with local fallback, only when the user enabled cloud models. Solver B and the
 visualization reviewer use a second vendor when available (`second_opinion`). Escalation of local output to premium
@@ -111,6 +119,9 @@ All JSON. Base `/api`.
 | GET | `/documents` | `DocumentSummary[]` |
 | POST | `/documents` (multipart `file`) | `DocumentSummary` |
 | GET | `/documents/{doc_id}` | `DocumentDetail` (chapters → sections with status and generated cover revision) |
+| PATCH | `/documents/{doc_id}/title` body `{title}` | `{title}`; changes the display title only |
+| GET | `/documents/{doc_id}/title-suggestion` | `{title: string\|null}`; cleans known filename suffixes or reads PDF metadata/title-page text, without saving |
+| POST | `/documents/{doc_id}/restructure` | Re-read the outline before processing; returns `job_id` when a local vision search is queued |
 | DELETE | `/documents/{doc_id}` | `204`; deletes AXIOM's library copy and derived state. Refused while any job for the book is queued or running. |
 | POST / GET | `/documents/{doc_id}/cover` / `/documents/{doc_id}/cover.png` | Queue a Codex cover design / read the locally rendered PNG; Codex receives only the title and a variation seed. |
 | GET | `/jobs` | Running work, queue priority order, dependencies, model overrides and history |

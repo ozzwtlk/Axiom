@@ -23,6 +23,7 @@ class ChatRequest:
     max_tokens: int = 2048
     temperature: float = 0.0
     thinking: bool = False
+    local_reasoning_budget: int | None = None  # optional llama.cpp thinking-token cap
 
 
 @dataclass

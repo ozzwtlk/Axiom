@@ -4,6 +4,7 @@ Model ids
   local                  the local model (llama.cpp, vision) — default for everything token-heavy
   claude-code:<alias>    Claude Code CLI on the user's Claude subscription (sonnet, opus, haiku, fable, ...)
   codex:<model|default>  Codex CLI on the user's ChatGPT subscription
+  antigravity:<model|default>  Google Antigravity CLI (`agy`) on the user's Google account
   api:anthropic          Anthropic API (only if ANTHROPIC_API_KEY is set; billed per token)
   api:openai             OpenAI API (only if OPENAI_API_KEY is set; billed per token)
 
@@ -70,7 +71,8 @@ GROUP_BY_ID = {g.id: g for g in GROUPS}
 TASK_GROUP = {t: g.id for g in GROUPS for t in g.tasks}
 
 # preference order for "auto premium": subscriptions first (no per-token cost), then paid APIs
-PREMIUM_ORDER = ("claude-code:sonnet", "codex:default", "claude-code:opus", "api:anthropic", "api:openai")
+PREMIUM_ORDER = ("claude-code:sonnet", "codex:default", "claude-code:opus", "antigravity:default", "api:anthropic",
+                 "api:openai")
 
 
 def _claude_models() -> list[str]:
@@ -79,6 +81,27 @@ def _claude_models() -> list[str]:
 
 def _codex_models() -> list[str]:
     return [m.strip() for m in os.environ.get("AXIOM_CODEX_MODELS", "default").split(",") if m.strip()]
+
+
+def _antigravity_models() -> dict[str, str]:
+    from axiom.api.internal import role
+    from axiom.model_adapters.cli_agents import AntigravityAdapter
+
+    entries = {"default": "Antigravity · Default"}
+    if role() == "server":
+        # The storage server doesn't run agy. Use the catalogs reported by workers, including offline ones
+        # so an existing routing selection can still be saved while the worker is disconnected.
+        for row in db.q("SELECT models FROM workers ORDER BY last_seen"):
+            for m in json.loads(row["models"]).get("models", []):
+                if m["id"].startswith("antigravity:") and m["id"] != "antigravity:default":
+                    entries[m["id"].split(":", 1)[1]] = m["label"]
+    else:
+        for slug, label in AntigravityAdapter().model_list().items():
+            entries[slug] = f"Antigravity · {label}"
+    for slug in os.environ.get("AXIOM_ANTIGRAVITY_MODELS", "").split(","):
+        if slug := slug.strip():
+            entries.setdefault(slug, f"Antigravity · {slug}")
+    return entries
 
 
 def daily_limit(task: str | None = None) -> int:
@@ -96,6 +119,8 @@ def catalog() -> list[dict]:
              "vision": True} for m in _claude_models()]
     out += [{"id": f"codex:{m}", "label": "Codex" + ("" if m == "default" else f" · {m}"), "kind": "subscription",
              "vision": False} for m in _codex_models()]
+    out += [{"id": f"antigravity:{m}", "label": label, "kind": "subscription", "vision": False}
+            for m, label in _antigravity_models().items()]
     if os.environ.get("ANTHROPIC_API_KEY"):
         out.append({"id": "api:anthropic", "label": "Anthropic API (per-token billing)", "kind": "api", "vision": True})
     if os.environ.get("OPENAI_API_KEY"):
@@ -109,6 +134,9 @@ _avail_lock = threading.Lock()
 
 def available(model_id: str) -> bool:
     """Cheap availability check (binary installed / key present / local server up), cached for 60 s."""
+    if model_id.startswith("antigravity:"):
+        from axiom.model_adapters.cli_agents import AntigravityAdapter
+        return AntigravityAdapter().login_status()["logged_in"] and model_id.split(":", 1)[1] in _antigravity_models()
     now = time.monotonic()
     with _avail_lock:
         hit = _avail_cache.get(model_id)
@@ -250,14 +278,28 @@ def _resolve(group: str, override: str | None, profile: str) -> Route:
 def report() -> dict:
     """This machine's models with availability (installed, signed in, server up) and today's usage, plus what
     "auto" resolves to for every task group. Sent by workers to the server when they connect."""
-    from axiom.model_adapters.cli_agents import ClaudeCodeAdapter, CodexAdapter
-    status = {"claude-code": ClaudeCodeAdapter().login_status(), "codex": CodexAdapter().login_status()}
+    from axiom.model_adapters.cli_agents import AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter
+    from axiom.orchestration.llm import get_adapter
+
+    served = getattr(get_adapter("local_text"), "served_model", lambda: None)()
+    local_label = {
+        "qwen4-35b-a3b-q4kxl": "Qwen4-35B-A3B · UD-Q4_K_XL (llama.cpp)",
+        "qwen3.6-35b-a3b-q4kxl": "Qwen3.6-35B-A3B · UD-Q4_K_XL (llama.cpp)",
+    }.get(served, f"{served} (local)" if served else None)
+    status = {"claude-code": ClaudeCodeAdapter().login_status(), "codex": CodexAdapter().login_status(),
+              "antigravity": AntigravityAdapter().login_status()}
+    start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    usage = {r["model"]: r["n"] for r in db.q(
+        "SELECT model, COUNT(*) n FROM llm_calls WHERE model_class='premium' AND cached=0 AND ts>=? GROUP BY model",
+        (start,))}
     out = []
     for m in catalog():
+        if m["id"] == "local" and local_label:
+            m = dict(m, label=local_label)
         st = status.get(m["id"].split(":", 1)[0], {})
         usable = available(m["id"]) and st.get("logged_in", True)
         sub = m["kind"] == "subscription"
         out.append(dict(m, available=usable, detail=st.get("detail") or ("" if usable else "not reachable"),
-                        calls_today=calls_today(m["id"]) if sub else None, daily_limit=daily_limit() if sub else None))
+                        calls_today=usage.get(m["id"], 0) if sub else None, daily_limit=daily_limit() if sub else None))
     return {"models": out, "groups": [{"id": g.id, "label": g.label, "heavy": g.heavy, "vision": g.vision,
                                        "help": g.help, "auto": resolve(g.id).model} for g in GROUPS]}

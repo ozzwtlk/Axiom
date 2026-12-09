@@ -58,6 +58,9 @@ def enqueue_document(doc_id: str, chapter_numbers: list[int], profile: str = "ec
     prev_opt = None
     with db.connect() as c:
         _lock_document(c, doc_id)
+        if c.execute("SELECT 1 FROM jobs WHERE doc_id=? AND kind='outline' AND status IN ('pending','running')",
+                     (doc_id,)).fetchone():
+            raise ValueError("Wait for the contents scan to finish before processing this book")
         for n in sorted(chapter_numbers):
             if parallel:
                 prev_opt = None
@@ -225,6 +228,20 @@ _GROUP_OF_KIND = {"transcribe": "transcribe", "optimize": "optimize", "verify": 
 def _lock_document(c, doc_id):
     if not c.execute("UPDATE documents SET id=id WHERE id=?", (doc_id,)).rowcount:
         raise KeyError(doc_id)
+
+
+def enqueue_outline(doc_id: str) -> str:
+    from axiom.ingestion.pdf import _check_restructure
+    with db.connect(immediate=True) as c:
+        existing = c.execute("SELECT id FROM jobs WHERE doc_id=? AND kind='outline' AND status IN ('pending','running')",
+                             (doc_id,)).fetchone()
+        if existing:
+            return existing["id"]
+        _check_restructure(c, doc_id)
+        c.execute("DELETE FROM jobs WHERE kind='outline' AND doc_id=?", (doc_id,))
+        job_id = _add(c, doc_id, "outline", doc_id, [], "economy", "local")
+        c.execute("UPDATE jobs SET max_attempts=1 WHERE id=?", (job_id,))
+        return job_id
 
 
 def enqueue_cover(doc_id: str) -> str:
@@ -398,6 +415,9 @@ def can_run(job, selected: str = "auto") -> bool:
     has the model the job needs — so a Qwen run waits for the PC instead of failing on a laptop."""
     if WORKER_NAME and selected not in ("auto", WORKER_NAME):
         return False
+    if job["kind"] == "outline":
+        from axiom.orchestration import models
+        return models.available("local")
     group = _GROUP_OF_KIND.get(job["kind"])
     if not group:
         return True  # import / extract need no model
@@ -494,6 +514,11 @@ def _run_kind(job: dict, kind: str, target: str, profile: str, should_stop) -> N
     elif kind == "cover":
         from axiom.ingestion.cover import generate
         result = generate(job["doc_id"], job["model"], job["id"])
+    elif kind == "outline":
+        from axiom.ingestion.pdf import restructure
+        result = restructure(job["doc_id"], vision=True, job_id=job["id"])
+        if not result["changed"]:
+            raise RuntimeError("No contents table could be matched to the scanned chapter starts")
     elif kind == "anki":
         from axiom.anki.study import generate
         result = generate(target, job["model"])
@@ -544,7 +569,7 @@ def _worker(kinds: tuple[str, ...], idle_exit: bool, parallel_only: bool = False
 
 def start_workers(n_transcribe: int = 1, n_optimize: int | None = None, idle_exit: bool = False) -> list[threading.Thread]:
     """Transcription calls are internally parallel (local slots), so one transcribe worker suffices;
-    an optimize worker runs alongside so that ready sections are optimized while later ones transcribe."""
+    Optimize and verify use separate lanes so a large verification cannot block later rewrites."""
     import os
     if n_optimize is None:  # chapter chains are independent, so >1 lets two chapters optimize concurrently
         n_optimize = int(os.environ.get("AXIOM_OPTIMIZE_WORKERS", "1"))
@@ -560,8 +585,8 @@ def start_workers(n_transcribe: int = 1, n_optimize: int | None = None, idle_exi
             threads.append(t)
     # diagrams (a subscription model, not the GPU) run on their own thread, in parallel with the pipeline
     for kinds, n in ((("import", "extract", "reextract", "transcribe", "quality"), n_transcribe),
-                     (("optimize", "verify", "extract", "reextract", "reconcile", "quality"), n_optimize),
-                     (("diagram", "cover"), 1), (("anki",), 1)):
+                     (("optimize", "extract", "reextract", "reconcile", "quality"), n_optimize),
+                     (("verify",), 1), (("diagram", "cover"), 1), (("anki",), 1), (("outline",), 1)):
         for _ in range(n):
             t = threading.Thread(target=_worker, args=(kinds, idle_exit), daemon=True)
             t.start()
@@ -581,13 +606,12 @@ def run_until_idle() -> None:
 def _import_from_inbox(rel: str) -> dict:
     from axiom.ingestion.pdf import import_pdf
     from axiom.storage import files
-    from pathlib import Path
     local = files.fetch(rel)
     name = rel.split("__", 1)[-1]
-    staged = local.with_name(name)  # import under the original file name (it becomes the default title)
+    staged = local.with_name(name)  # retain the original filename as a fallback, not an explicit title override
     local.replace(staged)
     try:
-        doc_id = import_pdf(staged, Path(name).stem)
+        doc_id = import_pdf(staged)
     finally:
         staged.unlink(missing_ok=True)
     files.remove(rel)

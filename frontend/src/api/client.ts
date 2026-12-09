@@ -136,7 +136,15 @@ export function runQuality(docId: string, body: { rerun: boolean; profile?: stri
   return request(`/documents/${enc(docId)}/quality`, json(body));
 }
 
-export function restructureDocument(docId: string, force = false): Promise<{ chapters: number; changed: boolean }> {
+export function renameDocument(docId: string, title: string) {
+  return request<{ title: string }>(`/documents/${enc(docId)}/title`, { ...json({ title }), method: "PATCH" });
+}
+
+export function suggestDocumentTitle(docId: string) {
+  return request<{ title: string | null }>(`/documents/${enc(docId)}/title-suggestion`);
+}
+
+export function restructureDocument(docId: string, force = false): Promise<{ chapters: number; changed: boolean; job_id?: string }> {
   return request(`/documents/${enc(docId)}/restructure${force ? "?force=true" : ""}`, json({}));
 }
 
